@@ -1,0 +1,16 @@
+[package]
+name = "bwliss-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Shared Bwliss IPC, KitWM client and date/time utilities"
+license = "LicenseRef-Unknown"
+repository = "https://git.buwryy.net/bwliss/bwliss-core"
+authors = ["Bwliss contributors"]
+
+[lib]
+name = "bwliss_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1.0"
