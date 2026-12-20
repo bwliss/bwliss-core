@@ -1,0 +1,17 @@
+# Notices
+
+Copyright (c) 2026 buwryy
+
+bwliss-core is licensed under the MIT license (see `LICENSE`).
+
+## Provenance
+
+This library is buwryy's own work, added in a single commit
+(`Add shared Bwliss IPC, KitWM client and date-time core`, 2026-12-20).
+No third-party source code is vendored in this repository.
+
+## Dependencies
+
+The sole direct dependency, `serde_json` (and its transitive dependencies),
+is linked by Cargo and remains under its own upstream license, included
+with that crate. It is not redistributed as source in this repository.

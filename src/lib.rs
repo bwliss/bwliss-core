@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Unknown
+// SPDX-License-Identifier: MIT
 //! Shared Bwliss desktop platform helpers: private Unix-datagram IPC, the
 //! KitWM instance IPC client and civil date/time arithmetic. Kept free of
 //! UI/rendering dependencies so shell, Files, Configure System and Screenshot

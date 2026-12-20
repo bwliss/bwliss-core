@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Shared Bwliss IPC, KitWM client and date/time utilities"
-license = "LicenseRef-Unknown"
+license = "MIT"
 repository = "https://git.buwryy.net/bwliss/bwliss-core"
-authors = ["Bwliss contributors"]
+authors = ["buwryy <hello@buwryy.net>"]
 
 [lib]
 name = "bwliss_core"

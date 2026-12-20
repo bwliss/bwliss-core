@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Unknown
+// SPDX-License-Identifier: MIT
 //! Private Unix-datagram IPC for Bwliss.
 
 use std::env;

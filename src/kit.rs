@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Unknown
+// SPDX-License-Identifier: MIT
 //! KitWM IPC client used by the Bwliss workspace bar.
 
 use std::io::{self, Read, Write};
