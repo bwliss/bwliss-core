@@ -38,6 +38,45 @@ pub struct Kit {
     path: PathBuf,
 }
 
+/// Compositor blur parameters reported by Kit's `get blur` IPC.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KitBlurSettings {
+    /// Whether backdrop blur is enabled globally.
+    pub enabled: bool,
+    /// Dual Kawase down/up pass count (`1..=8`).
+    pub passes: u8,
+    /// Dual Kawase sample radius offset.
+    pub radius: f32,
+    /// Whether windows blur only wallpaper.
+    pub xray: bool,
+    /// Whether Dual Kawase downsamples between passes.
+    pub downsample: bool,
+    /// Whether layer surfaces blur their backdrop.
+    pub layers: bool,
+    /// Whether layer surfaces blur only wallpaper.
+    pub layer_xray: bool,
+    /// Film grain intensity (`0..=1`).
+    pub noise: f32,
+    /// Monochrome grain when true, RGB grain when false.
+    pub noise_mono: bool,
+}
+
+impl Default for KitBlurSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            passes: 3,
+            radius: 1.0,
+            xray: false,
+            downsample: true,
+            layers: true,
+            layer_xray: false,
+            noise: 0.0,
+            noise_mono: true,
+        }
+    }
+}
+
 /// One client/window exposed by Kit's `all-clients` response.
 ///
 /// Optional fields are defaulted when Kit omits them (or sends `null`) so the
@@ -73,6 +112,8 @@ pub struct KitClient {
     pub width: u32,
     /// Window height in logical pixels (defaults to 0).
     pub height: u32,
+    /// Compositor stacking index (`0` = bottommost), when reported by Kit.
+    pub z_order: Option<u32>,
 }
 
 /// One workspace tag exposed by Kit's `all-tags` response.
@@ -95,6 +136,34 @@ pub struct MonitorWorkspaces {
     pub workspaces: Vec<Workspace>,
 }
 
+/// One dock-icon rect in global compositor logical coordinates, as
+/// reported to KitWM with `genie targets`. KitWM matches it to a window by
+/// case-insensitive `app_id`; the rect is the icon's visible screen rect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenieTarget {
+    /// Application id the icon belongs to (KitWM's `appid` spelling).
+    pub app_id: String,
+    /// Global logical x of the icon's top-left corner.
+    pub x: i32,
+    /// Global logical y of the icon's top-left corner.
+    pub y: i32,
+    /// Icon width in logical pixels; must be greater than 0 to be sent.
+    pub width: u32,
+    /// Icon height in logical pixels; must be greater than 0 to be sent.
+    pub height: u32,
+}
+
+/// One `watch genie` completion event: a genie flight has landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenieDone {
+    /// Kit's stable client id the flight belonged to.
+    pub id: u64,
+    /// Application id of the window, as KitWM reported it (may be empty).
+    pub app_id: String,
+    /// Whether the flight was a restore (`true`) or a minimize (`false`).
+    pub restore: bool,
+}
+
 /// Streaming `watch all-tags` connection.
 ///
 /// Call [`WorkspaceWatch::next_snapshot`] from a worker thread, never on the
@@ -111,6 +180,21 @@ pub struct WorkspaceWatch {
     stream: UnixStream,
     /// Unconsumed bytes received from the socket. May contain multiple
     /// coalesced lines and/or a partial line retained across timeouts.
+    buffer: Vec<u8>,
+}
+
+/// Streaming `watch genie` connection.
+///
+/// Call [`GenieWatch::next_done`] from a worker thread, never on the UI
+/// thread. A read timeout is normal and returns `Ok(None)`; a dropped
+/// connection or protocol error returns `Err`, after which the watch is no
+/// longer usable: drop it and call [`Kit::watch_genie`] to reconnect on the
+/// same pinned socket. Events that arrive before (re)subscribing are not
+/// replayed by KitWM, matching its `watch all-tags` behaviour.
+#[derive(Debug)]
+pub struct GenieWatch {
+    stream: UnixStream,
+    /// Unconsumed bytes received from the socket; see [`WorkspaceWatch`].
     buffer: Vec<u8>,
 }
 
@@ -193,6 +277,13 @@ impl Kit {
         clients_from_value(&value)
     }
 
+    /// Reads Kit's live runtime blur configuration via `get blur`.
+    pub fn blur(&self) -> io::Result<KitBlurSettings> {
+        let value = self.request("get blur")?;
+        check_error(&value)?;
+        Ok(blur_settings_from_value(&value))
+    }
+
     /// Focuses client `id` with `dispatch focusid client,<id>`.
     ///
     /// `id` must be greater than 0; 0 is rejected before connecting. Requires
@@ -250,6 +341,15 @@ impl Kit {
         self.dispatch_success(&format!("dispatch view,{id}"))
     }
 
+    /// Asks KitWM to re-run its Python configuration (`reload_config`).
+    ///
+    /// The Python interpreter reads `~/.config/kit/config.py`, so callers
+    /// write updated overrides (and touch config.py) first. Performs blocking
+    /// Unix-socket I/O; call it off the UI thread.
+    pub fn reload_config(&self) -> io::Result<()> {
+        self.dispatch_success("dispatch reload_config")
+    }
+
     /// Sends a raw `dispatch ...` request. The line is bounded and must not
     /// contain control characters; callers use this for allowlisted kitchen
     /// dispatchers not wrapped by a dedicated helper.
@@ -283,14 +383,72 @@ impl Kit {
     fn dispatch_success(&self, line: &str) -> io::Result<()> {
         let value = self.request(line)?;
         check_error(&value)?;
-        if value.get("success").and_then(Value::as_bool) == Some(true) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected dispatch response from Kit IPC",
-            ))
+        check_success(&value, "dispatch")
+    }
+
+    /// Publishes dock-icon rects with `genie targets <appid> <x> <y> <w>
+    /// <h>;...`, the rects KitWM's genie folds windows into.
+    ///
+    /// Entries with an empty/whitespace/`;`-containing `app_id` or a zero
+    /// size cannot be spelled on the wire and are skipped. The batch is
+    /// split into request lines that fit the same size bound as every other
+    /// request; an empty (or all-invalid) batch sends nothing, because
+    /// KitWM's targets command only upserts and has no way to clear a
+    /// previously published rect.
+    ///
+    /// Performs blocking Unix-socket I/O; call it off the UI thread.
+    pub fn genie_targets(&self, targets: &[GenieTarget]) -> io::Result<()> {
+        for line in genie_targets_lines(targets) {
+            let value = self.request(&line)?;
+            check_error(&value)?;
+            check_success(&value, "genie targets")?;
         }
+        Ok(())
+    }
+
+    /// Restores a minimized client through the genie with
+    /// `genie restore <id> [x y w h]`.
+    ///
+    /// `id` must be greater than 0; 0 is rejected before connecting. When
+    /// `target` is `Some` with a positive size its rect is sent, so the
+    /// window unfolds from exactly that icon; `None` (or a zero size) sends
+    /// the bare restore and KitWM falls back to the icon captured when the
+    /// window minimized.
+    ///
+    /// Performs blocking Unix-socket I/O; call it off the UI thread.
+    pub fn genie_restore(&self, id: u64, target: Option<&GenieTarget>) -> io::Result<()> {
+        if id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client id must be greater than 0",
+            ));
+        }
+        let line = match target {
+            Some(target) if target.width > 0 && target.height > 0 => format!(
+                "genie restore {id} {} {} {} {}",
+                target.x, target.y, target.width, target.height
+            ),
+            _ => format!("genie restore {id}"),
+        };
+        let value = self.request(&line)?;
+        check_error(&value)?;
+        check_success(&value, "genie restore")
+    }
+
+    /// Opens a `watch genie` stream on this client's pinned socket path.
+    ///
+    /// Performs blocking Unix-socket I/O; call it off the UI thread. Connect
+    /// has no explicit timeout and the subscribe write is bounded by the 5 s
+    /// write timeout.
+    pub fn watch_genie(&self) -> io::Result<GenieWatch> {
+        let mut stream = UnixStream::connect(&self.path)?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(WATCH_POLL_TIMEOUT))?;
+        write_request(&mut stream, "watch genie")?;
+        Ok(GenieWatch {
+            stream,
+            buffer: Vec::new(),
+        })
     }
 
     /// Opens a `watch all-tags` stream on this client's pinned socket path.
@@ -388,6 +546,185 @@ impl WorkspaceWatch {
             }
         }
     }
+}
+
+impl GenieWatch {
+    /// Waits up to one absolute 500 ms deadline for the next genie
+    /// completion event.
+    ///
+    /// * `Ok(Some(done))` — a `{"event":"done",...}` line arrived.
+    /// * `Ok(None)` — the deadline expired with no completion yet. Lines
+    ///   that are not completions are consumed and skipped; a partial line
+    ///   is retained, so calling again continues where this left off.
+    /// * `Err(_)` — the server closed/truncated the stream, sent invalid
+    ///   JSON, or sent an error object. The watch is no longer usable;
+    ///   drop it and call [`Kit::watch_genie`] to reconnect.
+    ///
+    /// This performs blocking Unix-socket I/O for at most the 500 ms read
+    /// deadline; call it off the UI thread.
+    pub fn next_done(&mut self) -> io::Result<Option<GenieDone>> {
+        let deadline = Instant::now() + WATCH_POLL_TIMEOUT;
+        let mut chunk = [0_u8; READ_CHUNK_BYTES];
+        loop {
+            while let Some(newline) = self.buffer.iter().position(|&byte| byte == b'\n') {
+                if newline > MAX_MESSAGE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Kit IPC watch message exceeds {MAX_MESSAGE_BYTES} bytes"),
+                    ));
+                }
+                let remainder = self.buffer.split_off(newline + 1);
+                let line = std::mem::replace(&mut self.buffer, remainder);
+                // KitWM fans plain `changed` ping lines out to every event
+                // subscriber alongside genie completions, so a line that
+                // is not JSON is skipped, not fatal; only a `done` object
+                // with malformed fields is a protocol error.
+                let Ok(value) = serde_json::from_slice::<Value>(&line[..newline]) else {
+                    continue;
+                };
+                check_error(&value)?;
+                if let Some(done) = genie_done_from_value(&value)? {
+                    return Ok(Some(done));
+                }
+            }
+            if self.buffer.len() > MAX_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Kit IPC watch message exceeds {MAX_MESSAGE_BYTES} bytes"),
+                ));
+            }
+            let Some(remaining) = deadline_remaining(deadline) else {
+                return Ok(None);
+            };
+            self.stream.set_read_timeout(Some(remaining))?;
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    let message = if self.buffer.is_empty() {
+                        "Kit IPC watch connection closed"
+                    } else {
+                        "truncated response from Kit IPC watch"
+                    };
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, message));
+                }
+                Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn check_success(value: &Value, what: &str) -> io::Result<()> {
+    if value.get("success").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected {what} response from Kit IPC"),
+        ))
+    }
+}
+
+/// Spells genie target batches as `genie targets ...` request lines, each
+/// short enough for [`write_request`]'s bound. Entries that cannot be
+/// spelled (empty or separator-bearing app id, zero size) are dropped.
+fn genie_targets_lines(targets: &[GenieTarget]) -> Vec<String> {
+    const PREFIX: &str = "genie targets ";
+    let mut lines = Vec::new();
+    let mut line = PREFIX.to_owned();
+    let mut entries_on_line = 0_usize;
+    for target in targets {
+        let app_id = target.app_id.trim();
+        if app_id.is_empty()
+            || app_id.len() > 256
+            || app_id
+                .chars()
+                .any(|ch| ch == ';' || ch.is_whitespace() || ch.is_control())
+            || target.width == 0
+            || target.height == 0
+        {
+            continue;
+        }
+        let entry = format!(
+            "{app_id} {} {} {} {}",
+            target.x, target.y, target.width, target.height
+        );
+        let separator = if entries_on_line > 0 { 1 } else { 0 };
+        if entries_on_line > 0 && line.len() + separator + entry.len() > MAX_REQUEST_BYTES {
+            lines.push(std::mem::replace(&mut line, PREFIX.to_owned()));
+            entries_on_line = 0;
+        }
+        if line.len() + entry.len() > MAX_REQUEST_BYTES {
+            // A single entry that cannot fit the request bound alone is
+            // dropped rather than sent truncated.
+            continue;
+        }
+        if entries_on_line > 0 {
+            line.push(';');
+        }
+        line.push_str(&entry);
+        entries_on_line += 1;
+    }
+    if entries_on_line > 0 {
+        lines.push(line);
+    }
+    lines
+}
+
+fn genie_done_from_value(value: &Value) -> io::Result<Option<GenieDone>> {
+    let Some(entry) = value.as_object() else {
+        return Ok(None);
+    };
+    match entry.get("event") {
+        Some(Value::String(event)) if event == "done" => {}
+        _ => return Ok(None),
+    }
+    let id = entry
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_genie_response("done event is missing a numeric id"))?;
+    let mut app_id = String::new();
+    for key in ["appid", "app_id"] {
+        match entry.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                app_id = text.trim().to_owned();
+                break;
+            }
+            Some(_) => {
+                return Err(invalid_genie_response(
+                    "done event has a non-string appid/app_id",
+                ));
+            }
+        }
+    }
+    let restore = match entry.get("restore") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(invalid_genie_response(
+                "done event has a non-boolean restore",
+            ));
+        }
+    };
+    Ok(Some(GenieDone {
+        id,
+        app_id,
+        restore,
+    }))
+}
+
+fn invalid_genie_response(message: &'static str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid Kit watch genie response: {message}"),
+    )
 }
 
 fn write_request(stream: &mut UnixStream, line: &str) -> io::Result<()> {
@@ -619,6 +956,10 @@ fn client_from_value(value: &Value) -> io::Result<KitClient> {
     let y = optional_client_i32(entry, "y")?;
     let width = optional_client_u32(entry, "width")?;
     let height = optional_client_u32(entry, "height")?;
+    let z_order = entry
+        .get("z_order")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
 
     Ok(KitClient {
         id,
@@ -635,7 +976,44 @@ fn client_from_value(value: &Value) -> io::Result<KitClient> {
         y,
         width,
         height,
+        z_order,
     })
+}
+
+fn blur_settings_from_value(value: &Value) -> KitBlurSettings {
+    let mut out = KitBlurSettings::default();
+    if let Some(v) = value.get("enabled").and_then(Value::as_bool) {
+        out.enabled = v;
+    }
+    if let Some(v) = value.get("passes").and_then(Value::as_u64) {
+        out.passes = (v as u8).clamp(1, 8);
+    }
+    if let Some(v) = value.get("radius").and_then(Value::as_f64) {
+        if v.is_finite() {
+            out.radius = (v as f32).clamp(0.5, 64.0);
+        }
+    }
+    if let Some(v) = value.get("xray").and_then(Value::as_bool) {
+        out.xray = v;
+    }
+    if let Some(v) = value.get("downsample").and_then(Value::as_bool) {
+        out.downsample = v;
+    }
+    if let Some(v) = value.get("layers").and_then(Value::as_bool) {
+        out.layers = v;
+    }
+    if let Some(v) = value.get("layer_xray").and_then(Value::as_bool) {
+        out.layer_xray = v;
+    }
+    if let Some(v) = value.get("noise").and_then(Value::as_f64) {
+        if v.is_finite() {
+            out.noise = (v as f32).clamp(0.0, 1.0);
+        }
+    }
+    if let Some(v) = value.get("noise_mono").and_then(Value::as_bool) {
+        out.noise_mono = v;
+    }
+    out
 }
 
 fn optional_client_string(
@@ -966,6 +1344,18 @@ mod tests {
             assert!(err.to_string().contains("out of range"), "{err}");
             server.finish();
         }
+    }
+
+    #[test]
+    fn reload_config_dispatches_reload() {
+        let (server, requests) = reply_once(|| r#"{"success":true}"#.to_string());
+        let kit = Kit::at(server.path()).unwrap();
+        kit.reload_config().unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "dispatch reload_config"
+        );
+        server.finish();
     }
 
     #[test]
@@ -1405,6 +1795,7 @@ mod tests {
                     y: -20,
                     width: 800,
                     height: 600,
+                    z_order: None,
                 },
                 KitClient {
                     id: 8,
@@ -1421,6 +1812,7 @@ mod tests {
                     y: 0,
                     width: 0,
                     height: 0,
+                    z_order: None,
                 },
                 KitClient {
                     id: 9,
@@ -1437,6 +1829,7 @@ mod tests {
                     y: 0,
                     width: 0,
                     height: 0,
+                    z_order: None,
                 },
             ]
         );
@@ -1562,5 +1955,253 @@ mod tests {
             "dispatch focusid client,99"
         );
         server.finish();
+    }
+
+    fn genie_target(app_id: &str, x: i32, y: i32, width: u32, height: u32) -> GenieTarget {
+        GenieTarget {
+            app_id: app_id.to_owned(),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn genie_targets_lines_skip_unspellable_entries_and_chunk() {
+        let lines = genie_targets_lines(&[
+            genie_target("zen", 10, 20, 30, 40),
+            genie_target("", 0, 0, 10, 10),
+            genie_target("has space", 0, 0, 10, 10),
+            genie_target("semi;colon", 0, 0, 10, 10),
+            genie_target("zero-width", 0, 0, 0, 10),
+            genie_target("org.other.App", -5, 700, 46, 46),
+        ]);
+        assert_eq!(
+            lines,
+            vec!["genie targets zen 10 20 30 40;org.other.App -5 700 46 46"]
+        );
+        assert!(genie_targets_lines(&[]).is_empty());
+        assert!(genie_targets_lines(&[genie_target("", 0, 0, 0, 0)]).is_empty());
+
+        let many: Vec<GenieTarget> = (0..80)
+            .map(|index| {
+                genie_target(
+                    &format!("app-{index}-with-a-long-id"),
+                    100 + index,
+                    700,
+                    46,
+                    46,
+                )
+            })
+            .collect();
+        let lines = genie_targets_lines(&many);
+        assert!(lines.len() > 1, "expected chunking, got {lines:?}");
+        for line in &lines {
+            assert!(line.len() <= MAX_REQUEST_BYTES, "{line}");
+            assert!(line.starts_with("genie targets "), "{line}");
+        }
+        let entries: usize = lines
+            .iter()
+            .map(|line| line.strip_prefix("genie targets ").unwrap().split(';').count())
+            .sum();
+        assert_eq!(entries, many.len());
+    }
+
+    #[test]
+    fn genie_targets_sends_spelled_batch_and_requires_success() {
+        let (tx, requests) = mpsc::channel();
+        let server = FixtureServer::spawn(move |mut stream| {
+            let request = read_request_line(&mut stream);
+            let _ = tx.send(request);
+            write_response_line(&mut stream, r#"{"success":true}"#);
+        });
+        let kit = Kit::at(server.path()).unwrap();
+        kit.genie_targets(&[
+            genie_target("zen", 10, 20, 30, 40),
+            genie_target("bad id", 0, 0, 1, 1),
+        ])
+        .unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "genie targets zen 10 20 30 40"
+        );
+        // An all-invalid batch sends nothing at all.
+        kit.genie_targets(&[genie_target("", 0, 0, 0, 0)]).unwrap();
+        assert!(requests.recv_timeout(Duration::from_millis(150)).is_err());
+        server.finish();
+
+        let (server, requests) =
+            reply_once(|| r#"{"error":"genie targets unavailable"}"#.to_string());
+        let kit = Kit::at(server.path()).unwrap();
+        let err = kit
+            .genie_targets(&[genie_target("zen", 1, 2, 3, 4)])
+            .unwrap_err();
+        assert!(err.to_string().contains("genie targets unavailable"), "{err}");
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "genie targets zen 1 2 3 4"
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn genie_restore_targeted_and_bare_lines() {
+        let (server, requests) = reply_once(|| r#"{"success":true}"#.to_string());
+        let kit = Kit::at(server.path()).unwrap();
+        kit.genie_restore(5, Some(&genie_target("zen", 100, 700, 46, 46)))
+            .unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "genie restore 5 100 700 46 46"
+        );
+        server.finish();
+
+        let (server, requests) = reply_once(|| r#"{"success":true}"#.to_string());
+        let kit = Kit::at(server.path()).unwrap();
+        kit.genie_restore(6, None).unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "genie restore 6"
+        );
+        server.finish();
+
+        // A zero-size rect degrades to the bare restore.
+        let (server, requests) = reply_once(|| r#"{"success":true}"#.to_string());
+        let kit = Kit::at(server.path()).unwrap();
+        kit.genie_restore(7, Some(&genie_target("zen", 0, 0, 0, 0)))
+            .unwrap();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "genie restore 7"
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn genie_restore_rejects_zero_id_before_connecting() {
+        let missing = socket_path();
+        let kit = Kit::at(missing).unwrap();
+        let err = kit.genie_restore(0, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("greater than 0"), "{err}");
+    }
+
+    #[test]
+    fn watch_genie_skips_non_done_events_and_reports_done() {
+        let (request_tx, requests) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let server = FixtureServer::spawn(move |mut stream| {
+            let request = read_request_line(&mut stream);
+            let _ = request_tx.send(request);
+            stream
+                .write_all(
+                    b"changed\n{\"event\":\"started\",\"id\":42}\nchanged\n{\"event\":\"done\",\"id\":42,\"appid\":\"zen\",\"restore\":true}\nchanged\n{\"event\":\"done\",\"id\":43,\"appid\":\"org.other\",\"restore\":false}\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+
+        let kit = Kit::at(server.path()).unwrap();
+        let mut watch = kit.watch_genie().unwrap();
+        assert_eq!(
+            watch.next_done().unwrap(),
+            Some(GenieDone {
+                id: 42,
+                app_id: "zen".into(),
+                restore: true,
+            })
+        );
+        // The second completion was coalesced in the same read.
+        assert_eq!(
+            watch.next_done().unwrap(),
+            Some(GenieDone {
+                id: 43,
+                app_id: "org.other".into(),
+                restore: false,
+            })
+        );
+        // Nothing left: the absolute deadline expires cleanly.
+        assert_eq!(watch.next_done().unwrap(), None);
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "watch genie"
+        );
+        gate_tx.send(()).unwrap();
+        drop(watch);
+        server.finish();
+    }
+
+    #[test]
+    fn watch_genie_rejects_error_objects_and_malformed_done() {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let server = FixtureServer::spawn(move |mut stream| {
+            let _request = read_request_line(&mut stream);
+            write_response_line(&mut stream, r#"{"error":"genie watch unavailable"}"#);
+            gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let kit = Kit::at(server.path()).unwrap();
+        let mut watch = kit.watch_genie().unwrap();
+        let err = watch.next_done().unwrap_err();
+        assert!(err.to_string().contains("genie watch unavailable"), "{err}");
+        gate_tx.send(()).unwrap();
+        drop(watch);
+        server.finish();
+
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let server = FixtureServer::spawn(move |mut stream| {
+            let _request = read_request_line(&mut stream);
+            write_response_line(&mut stream, r#"{"event":"done","appid":"zen"}"#);
+            gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let kit = Kit::at(server.path()).unwrap();
+        let mut watch = kit.watch_genie().unwrap();
+        let err = watch.next_done().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        gate_tx.send(()).unwrap();
+        drop(watch);
+        server.finish();
+    }
+
+    #[test]
+    fn blur_parses_live_fields_and_defaults_missing_noise() {
+        let server = FixtureServer::spawn(|mut stream| {
+            let req = read_request_line(&mut stream);
+            assert_eq!(req, "get blur");
+            write_response_line(
+                &mut stream,
+                r#"{"enabled":true,"passes":4,"radius":2.5,"xray":false,"downsample":true,"layers":false,"layer_xray":false,"noise":0.06,"noise_mono":false}"#,
+            );
+        });
+        let kit = Kit::at(server.path()).unwrap();
+        let live = kit.blur().unwrap();
+        server.finish();
+        assert_eq!(
+            live,
+            KitBlurSettings {
+                enabled: true,
+                passes: 4,
+                radius: 2.5,
+                xray: false,
+                downsample: true,
+                layers: false,
+                layer_xray: false,
+                noise: 0.06,
+                noise_mono: false,
+            }
+        );
+
+        let fallback = blur_settings_from_value(&serde_json::json!({
+            "enabled": false,
+            "passes": 99,
+            "radius": 0.1
+        }));
+        assert!(!fallback.enabled);
+        assert_eq!(fallback.passes, 8);
+        assert_eq!(fallback.radius, 0.5);
+        assert_eq!(fallback.noise, 0.0);
+        assert!(fallback.noise_mono);
+        assert!(fallback.layers);
     }
 }
