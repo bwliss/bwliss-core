@@ -27,6 +27,11 @@ pub enum Command {
     LauncherToggle,
     LauncherOpen,
     LauncherClose,
+    LauncherClipboard,
+    EmojiToggle,
+    EmojiOpen,
+    EmojiOpenTab(String),
+    EmojiClose,
     WallpaperNext,
     WallpaperPrev,
     Screenshot,
@@ -71,6 +76,22 @@ impl Command {
             Command::LauncherToggle => Ok(b"launcher toggle".to_vec()),
             Command::LauncherOpen => Ok(b"launcher open".to_vec()),
             Command::LauncherClose => Ok(b"launcher close".to_vec()),
+            Command::LauncherClipboard => Ok(b"launcher clipboard".to_vec()),
+            Command::EmojiToggle => Ok(b"emoji toggle".to_vec()),
+            Command::EmojiOpen => Ok(b"emoji open".to_vec()),
+            Command::EmojiOpenTab(tab) => {
+                let bytes = tab.as_bytes();
+                if !valid_page(bytes) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid emoji tab name",
+                    ));
+                }
+                let mut out = b"emoji open ".to_vec();
+                out.extend_from_slice(bytes);
+                Ok(out)
+            }
+            Command::EmojiClose => Ok(b"emoji close".to_vec()),
             Command::WallpaperNext => Ok(b"wallpaper next".to_vec()),
             Command::WallpaperPrev => Ok(b"wallpaper prev".to_vec()),
             Command::Screenshot => Ok(b"screenshot".to_vec()),
@@ -115,6 +136,10 @@ pub fn parse_command(bytes: &[u8]) -> Option<Command> {
         b"launcher toggle" => Some(Command::LauncherToggle),
         b"launcher open" => Some(Command::LauncherOpen),
         b"launcher close" => Some(Command::LauncherClose),
+        b"launcher clipboard" => Some(Command::LauncherClipboard),
+        b"emoji toggle" => Some(Command::EmojiToggle),
+        b"emoji open" => Some(Command::EmojiOpen),
+        b"emoji close" => Some(Command::EmojiClose),
         b"wallpaper next" => Some(Command::WallpaperNext),
         b"wallpaper prev" => Some(Command::WallpaperPrev),
         b"screenshot" => Some(Command::Screenshot),
@@ -141,6 +166,13 @@ pub fn parse_command(bytes: &[u8]) -> Option<Command> {
                 }
                 let tab = std::str::from_utf8(tab).ok()?;
                 return Some(Command::ClockOpen(tab.to_owned()));
+            }
+            if let Some(tab) = bytes.strip_prefix(b"emoji open ") {
+                if !valid_page(tab) {
+                    return None;
+                }
+                let tab = std::str::from_utf8(tab).ok()?;
+                return Some(Command::EmojiOpenTab(tab.to_owned()));
             }
             let page = bytes.strip_prefix(b"settings show ")?;
             if !valid_page(page) {
@@ -721,6 +753,12 @@ mod tests {
             Command::LauncherToggle,
             Command::LauncherOpen,
             Command::LauncherClose,
+            Command::LauncherClipboard,
+            Command::EmojiToggle,
+            Command::EmojiOpen,
+            Command::EmojiOpenTab("klipy".to_owned()),
+            Command::EmojiOpenTab("tenor".to_owned()),
+            Command::EmojiClose,
             Command::WallpaperNext,
             Command::WallpaperPrev,
             Command::Screenshot,
