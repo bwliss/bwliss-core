@@ -2003,7 +2003,12 @@ mod tests {
         }
         let entries: usize = lines
             .iter()
-            .map(|line| line.strip_prefix("genie targets ").unwrap().split(';').count())
+            .map(|line| {
+                line.strip_prefix("genie targets ")
+                    .unwrap()
+                    .split(';')
+                    .count()
+            })
             .sum();
         assert_eq!(entries, many.len());
     }
@@ -2037,7 +2042,10 @@ mod tests {
         let err = kit
             .genie_targets(&[genie_target("zen", 1, 2, 3, 4)])
             .unwrap_err();
-        assert!(err.to_string().contains("genie targets unavailable"), "{err}");
+        assert!(
+            err.to_string().contains("genie targets unavailable"),
+            "{err}"
+        );
         assert_eq!(
             requests.recv_timeout(Duration::from_secs(2)).unwrap(),
             "genie targets zen 1 2 3 4"

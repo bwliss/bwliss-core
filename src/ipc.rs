@@ -997,7 +997,11 @@ mod tests {
         let dotted = socket_path_in(&rt.path, OsStr::new("./sub/../wayland-1")).unwrap();
         assert_eq!(relative, absolute);
         assert_eq!(relative, dotted);
-        assert!(relative.file_name().unwrap().to_string_lossy().starts_with("n-"));
+        assert!(relative
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("n-"));
     }
 
     #[test]
@@ -1032,7 +1036,11 @@ mod tests {
         )
         .unwrap();
         assert_ne!(tricky, hashed);
-        assert!(tricky.file_name().unwrap().to_string_lossy().starts_with("n-"));
+        assert!(tricky
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("n-"));
     }
 
     #[test]
