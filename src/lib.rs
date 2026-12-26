@@ -4,6 +4,7 @@
 //! UI/rendering dependencies so shell, Files, Configure System and Screenshot
 //! can depend on the same protocol definitions without circular app deps.
 
+pub use atomical::logging;
 pub mod datetime;
 pub mod ipc;
 pub mod kit;

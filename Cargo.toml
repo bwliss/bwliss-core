@@ -13,4 +13,5 @@ name = "bwliss_core"
 path = "src/lib.rs"
 
 [dependencies]
+atomical = { path = "../libatomical" }
 serde_json = "1.0"
