@@ -9,10 +9,7 @@
     </picture>
   </a>
   <a href="https://github.com/bwliss/bwliss-core/actions/workflows/ci.yml">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/CI-GitHub%20Actions.svg?variant=secondary&size=sm&mode=dark&logo=githubactions">
-      <img alt="CI" src="https://shieldcn.dev/badge/CI-GitHub%20Actions.svg?variant=secondary&size=sm&mode=light&logo=githubactions">
-    </picture>
+    <img alt="GitHub Actions CI" src="https://github.com/bwliss/bwliss-core/actions/workflows/ci.yml/badge.svg?branch=main">
   </a>
   <a href="LICENSE">
     <picture>
@@ -25,7 +22,3 @@
 The crate handles the shell and Files control sockets, KitWM requests, and date and time arithmetic. The Kit client uses the socket selected for the current session.
 
 With `libatomical` checked out next to this repo, run `cargo test --locked`.
-
-for inquiries, contact hello@buwryy.net
-
-<p align="center">made with ♡ by <a href="https://github.com/buwryme">buwryme</a></p>
