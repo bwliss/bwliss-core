@@ -15,8 +15,6 @@ const MAX_MESSAGES_PER_DRAIN: usize = 256;
 const MAX_PAGE_LEN: usize = 64;
 const MAX_SOCKET_PATH: usize = 107;
 const RUNTIME_SUBDIR: &str = "bwliss";
-// Linux open(2) O_NOFOLLOW: refuse a symlinked lock file.
-const O_NOFOLLOW: i32 = 0o400000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -410,7 +408,7 @@ fn acquire_guard(lock_path: &Path) -> io::Result<fs::File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(lock_path)?;
 
     match file.try_lock() {
