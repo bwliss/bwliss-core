@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 const MAX_DATAGRAM: usize = 4096;
 const MAX_MESSAGES_PER_DRAIN: usize = 256;
 const MAX_PAGE_LEN: usize = 64;
+const MAX_QUERY_LEN: usize = 256;
 const MAX_SOCKET_PATH: usize = 107;
 const RUNTIME_SUBDIR: &str = "bwliss";
 
@@ -53,6 +54,12 @@ pub enum Command {
     NotificationsToggle,
     NotificationsOpen,
     NotificationsClose,
+    ControlCentreOpen,
+    /// Opens the control centre in its layout editor.
+    ControlCentreStudio,
+    /// Opens the launcher with this text already typed.
+    LauncherQuery(String),
+    OnboardingOpen,
 }
 
 impl Command {
@@ -115,6 +122,18 @@ impl Command {
             Command::NotificationsToggle => Ok(b"notifications toggle".to_vec()),
             Command::NotificationsOpen => Ok(b"notifications open".to_vec()),
             Command::NotificationsClose => Ok(b"notifications close".to_vec()),
+            Command::ControlCentreOpen => Ok(b"control-centre open".to_vec()),
+            Command::ControlCentreStudio => Ok(b"control-centre studio".to_vec()),
+            Command::OnboardingOpen => Ok(b"onboarding open".to_vec()),
+            Command::LauncherQuery(query) => {
+                if !valid_query(query) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid launcher query",
+                    ));
+                }
+                Ok(format!("launcher query {query}").into_bytes())
+            }
             Command::ClockOpen(tab) => {
                 let bytes = tab.as_bytes();
                 if !valid_page(bytes) {
@@ -166,7 +185,14 @@ pub fn parse_command(bytes: &[u8]) -> Option<Command> {
         b"notifications toggle" => Some(Command::NotificationsToggle),
         b"notifications open" => Some(Command::NotificationsOpen),
         b"notifications close" => Some(Command::NotificationsClose),
+        b"control-centre open" => Some(Command::ControlCentreOpen),
+        b"control-centre studio" => Some(Command::ControlCentreStudio),
+        b"onboarding open" => Some(Command::OnboardingOpen),
         _ => {
+            if let Some(query) = bytes.strip_prefix(b"launcher query ") {
+                let query = std::str::from_utf8(query).ok()?;
+                return valid_query(query).then(|| Command::LauncherQuery(query.to_owned()));
+            }
             if let Some(tab) = bytes.strip_prefix(b"clock open ") {
                 if !valid_page(tab) {
                     return None;
@@ -189,6 +215,10 @@ pub fn parse_command(bytes: &[u8]) -> Option<Command> {
             Some(Command::SettingsShow(page.to_owned()))
         }
     }
+}
+
+fn valid_query(query: &str) -> bool {
+    !query.is_empty() && query.len() <= MAX_QUERY_LEN && !query.chars().any(char::is_control)
 }
 
 fn valid_page(bytes: &[u8]) -> bool {
@@ -214,6 +244,11 @@ pub struct Server {
 impl Server {
     pub fn bind_files() -> io::Result<Self> {
         Self::bind_in(&runtime_dir()?, &files_display())
+    }
+
+    /// Bind the socket of one shell part, for when the parts run separately.
+    pub fn bind_part(part: &str) -> io::Result<Self> {
+        Self::bind_in(&runtime_dir()?, &part_display(part))
     }
 
     /// Bind the display-specific IPC socket for this process's runtime dir.
@@ -695,6 +730,23 @@ fn files_display() -> std::ffi::OsString {
     name
 }
 
+fn part_display(part: &str) -> OsString {
+    let mut name = display_name();
+    name.push(".part-");
+    name.push(part);
+    name
+}
+
+/// Send one command straight to a separately running shell part.
+pub fn send_part(part: &str, command: &Command) -> io::Result<()> {
+    send_to_display(&runtime_dir()?, &part_display(part), command)
+}
+
+/// A private file next to this display's socket that shell parts share.
+pub fn shared_file(name: &str) -> io::Result<PathBuf> {
+    Ok(socket_path()?.with_extension(name))
+}
+
 pub fn send_files(command: &Command) -> io::Result<()> {
     send_to_display(&runtime_dir()?, &files_display(), command)
 }
@@ -783,6 +835,10 @@ mod tests {
             Command::NotificationsToggle,
             Command::NotificationsOpen,
             Command::NotificationsClose,
+            Command::ControlCentreOpen,
+            Command::ControlCentreStudio,
+            Command::LauncherQuery(">theme été".to_owned()),
+            Command::OnboardingOpen,
             Command::ClockToggle,
             Command::ClockClose,
             Command::ClockOpen("calendar".to_owned()),
