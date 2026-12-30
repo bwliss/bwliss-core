@@ -254,6 +254,11 @@ impl Server {
         Ok(commands)
     }
 
+    /// A second handle to the socket, for an event loop to wait on.
+    pub fn try_clone_socket(&self) -> io::Result<UnixDatagram> {
+        self.socket.try_clone()
+    }
+
     /// The socket path this server is bound to.
     pub fn path(&self) -> &Path {
         &self.path
