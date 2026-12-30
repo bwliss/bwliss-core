@@ -277,6 +277,29 @@ impl Kit {
         clients_from_value(&value)
     }
 
+    /// Reads where every window sits on its own workspace, as `[x, y, width, height]` with its
+    /// title bar. Unlike the client geometry this also covers workspaces that aren't on screen.
+    ///
+    /// Performs blocking Unix-socket I/O; call it off the UI thread.
+    pub fn window_cells(&self) -> io::Result<std::collections::HashMap<u64, [i32; 4]>> {
+        let value = self.request("get all-clients")?;
+        check_error(&value)?;
+        let clients = value.get("clients").and_then(Value::as_array);
+        Ok(clients
+            .into_iter()
+            .flatten()
+            .filter_map(|client| {
+                let id = client.get("id")?.as_u64()?;
+                let cell = client.get("cell")?.as_array()?;
+                let mut out = [0; 4];
+                for (index, out) in out.iter_mut().enumerate() {
+                    *out = i32::try_from(cell.get(index)?.as_i64()?).ok()?;
+                }
+                Some((id, out))
+            })
+            .collect())
+    }
+
     /// Reads Kit's live runtime blur configuration via `get blur`.
     pub fn blur(&self) -> io::Result<KitBlurSettings> {
         let value = self.request("get blur")?;
